@@ -1,0 +1,409 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Transform: AWS::Serverless-2016-10-31
+
+Description: >
+  Serverless Image Processing System using S3,
+  EventBridge, Step Functions, Lambda, Rekognition,
+  DynamoDB and SNS.
+
+Resources:
+
+  # ============================================================
+  # S3 BUCKET
+  # ============================================================
+
+  ImageBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+
+  # ============================================================
+  # DYNAMODB TABLE
+  # ============================================================
+
+  ImageMetadataTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+
+      AttributeDefinitions:
+        - AttributeName: ImageKey
+          AttributeType: S
+
+      KeySchema:
+        - AttributeName: ImageKey
+          KeyType: HASH
+
+      SSESpecification:
+        SSEEnabled: true
+
+
+  # ============================================================
+  # SNS TOPIC
+  # ============================================================
+
+  ImageProcessingTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Image Processing Notifications
+
+
+  # ============================================================
+  # LAMBDA FUNCTION
+  # ============================================================
+
+  ImageProcessorFunction:
+    Type: AWS::Serverless::Function
+
+    Properties:
+      CodeUri: lambda/
+      Handler: process_image.lambda_handler
+      Runtime: python3.12
+
+      Timeout: 30
+      MemorySize: 256
+
+      Policies:
+
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub '${ImageBucket.Arn}/*'
+
+            - Effect: Allow
+              Action:
+                - rekognition:DetectFaces
+              Resource: '*'
+
+
+  # ============================================================
+  # STEP FUNCTIONS IAM ROLE
+  # ============================================================
+
+  StepFunctionsExecutionRole:
+    Type: AWS::IAM::Role
+
+    Properties:
+
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+
+        Statement:
+          - Effect: Allow
+
+            Principal:
+              Service:
+                - states.amazonaws.com
+
+            Action:
+              - sts:AssumeRole
+
+      Policies:
+
+        - PolicyName: InvokeImageProcessorLambda
+
+          PolicyDocument:
+            Version: '2012-10-17'
+
+            Statement:
+              - Effect: Allow
+
+                Action:
+                  - lambda:InvokeFunction
+
+                Resource:
+                  - !GetAtt ImageProcessorFunction.Arn
+
+
+        - PolicyName: StoreImageMetadata
+
+          PolicyDocument:
+            Version: '2012-10-17'
+
+            Statement:
+              - Effect: Allow
+
+                Action:
+                  - dynamodb:PutItem
+
+                Resource:
+                  - !GetAtt ImageMetadataTable.Arn
+
+
+        - PolicyName: PublishImageNotification
+
+          PolicyDocument:
+            Version: '2012-10-17'
+
+            Statement:
+              - Effect: Allow
+
+                Action:
+                  - sns:Publish
+
+                Resource:
+                  - !Ref ImageProcessingTopic
+
+
+  # ============================================================
+  # STEP FUNCTIONS STATE MACHINE
+  # ============================================================
+
+  ImageProcessingStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+
+    Properties:
+
+      StateMachineType: STANDARD
+
+      RoleArn:
+        !GetAtt StepFunctionsExecutionRole.Arn
+
+      DefinitionString:
+        !Sub |
+
+          {
+            "Comment": "Serverless Image Processing Workflow",
+
+            "StartAt": "ProcessImage",
+
+            "States": {
+
+              "ProcessImage": {
+
+                "Type": "Task",
+
+                "Resource": "arn:aws:states:::lambda:invoke",
+
+                "Parameters": {
+
+                  "FunctionName": "${ImageProcessorFunction.Arn}",
+
+                  "Payload": {
+
+                    "bucket.$": "$.detail.bucket.name",
+
+                    "key.$": "$.detail.object.key"
+
+                  }
+
+                },
+
+                "ResultSelector": {
+
+                  "bucket.$": "$.Payload.bucket",
+
+                  "key.$": "$.Payload.key",
+
+                  "faceDetected.$": "$.Payload.faceDetected",
+
+                  "faceCount.$": "$.Payload.faceCount",
+
+                  "status.$": "$.Payload.status",
+
+                  "processedAt.$": "$.Payload.processedAt"
+
+                },
+
+                "ResultPath": "$.processingResult",
+
+                "Next": "StoreMetadata"
+
+              },
+
+
+              "StoreMetadata": {
+
+                "Type": "Task",
+
+                "Resource": "arn:aws:states:::dynamodb:putItem",
+
+                "Parameters": {
+
+                  "TableName": "${ImageMetadataTable}",
+
+                  "Item": {
+
+                    "ImageKey": {
+                      "S.$": "$.processingResult.key"
+                    },
+
+                    "Bucket": {
+                      "S.$": "$.processingResult.bucket"
+                    },
+
+                    "FaceDetected": {
+                      "BOOL.$": "$.processingResult.faceDetected"
+                    },
+
+                    "FaceCount": {
+                      "N.$": "States.Format('{}', $.processingResult.faceCount)"
+                    },
+
+                    "Status": {
+                      "S.$": "$.processingResult.status"
+                    },
+
+                    "ProcessedAt": {
+                      "S.$": "$.processingResult.processedAt"
+                    }
+
+                  }
+
+                },
+                 "ResultPath": null,
+                "Next": "SendNotification"
+
+              },
+
+
+              "SendNotification": {
+
+                "Type": "Task",
+
+                "Resource": "arn:aws:states:::sns:publish",
+
+                "Parameters": {
+
+                  "TopicArn": "${ImageProcessingTopic}",
+
+                  "Subject": "Image Processing Completed",
+
+                  "Message.$": "States.Format('Image: {} | Face Detected: {} | Face Count: {} | Status: {}', $.processingResult.key, $.processingResult.faceDetected, $.processingResult.faceCount, $.processingResult.status)"
+
+                },
+
+                "End": true
+
+              }
+
+            }
+
+          }
+
+
+  # ============================================================
+  # EVENTBRIDGE IAM ROLE
+  # ============================================================
+
+  EventBridgeStepFunctionsRole:
+    Type: AWS::IAM::Role
+
+    Properties:
+
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+
+        Statement:
+
+          - Effect: Allow
+
+            Principal:
+              Service:
+                - events.amazonaws.com
+
+            Action:
+              - sts:AssumeRole
+
+      Policies:
+
+        - PolicyName: StartImageProcessingStateMachine
+
+          PolicyDocument:
+            Version: '2012-10-17'
+
+            Statement:
+
+              - Effect: Allow
+
+                Action:
+                  - states:StartExecution
+
+                Resource:
+                  - !Ref ImageProcessingStateMachine
+
+
+  # ============================================================
+  # EVENTBRIDGE RULE
+  # ============================================================
+
+  ImageUploadRule:
+    Type: AWS::Events::Rule
+
+    Properties:
+
+      Description:
+        Trigger Step Functions when an image is uploaded to S3.
+
+      EventPattern:
+
+        source:
+          - aws.s3
+
+        detail-type:
+          - Object Created
+
+        detail:
+
+          bucket:
+
+            name:
+              - !Ref ImageBucket
+
+      State: ENABLED
+
+      Targets:
+
+        - Arn:
+            !Ref ImageProcessingStateMachine
+
+          Id: ImageProcessingStateMachineTarget
+
+          RoleArn:
+            !GetAtt EventBridgeStepFunctionsRole.Arn
+
+
+# ============================================================
+# OUTPUTS
+# ============================================================
+
+Outputs:
+
+  S3BucketName:
+    Description: S3 bucket used for image uploads
+    Value:
+      !Ref ImageBucket
+
+
+  LambdaFunctionName:
+    Description: Image processing Lambda function
+    Value:
+      !Ref ImageProcessorFunction
+
+
+  DynamoDBTableName:
+    Description: DynamoDB table containing image metadata
+    Value:
+      !Ref ImageMetadataTable
+
+
+  SNSTopicArn:
+    Description: SNS notification topic
+    Value:
+      !Ref ImageProcessingTopic
+
+
+  StateMachineArn:
+    Description: Step Functions state machine ARN
+    Value:
+      !Ref ImageProcessingStateMachine
